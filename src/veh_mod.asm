@@ -19,7 +19,6 @@ TH          equ 18              ; hauteur en lignes
 TIMG        equ 2*TW*TH         ; taille d'une image (masque + donnee)
 V_Y0        equ 112-TH              ; y du haut du camion sur la route (rangee 13 ; le bas du camion = le bas de la route : 8 x 14 - 24)
 V_Y1        equ V_Y0              ; (une seule route : rangee 13)
-V_SPEED     equ 128             ; 1 octet toutes les 2 images exactement (25 pas/s, regulier) : 0,5 octet par image (1,4 x Papi)
 V_HP        equ 50              ; points de vie du camion de troupes quand ce n'est pas la mission du camion
 V_DROP      equ 100             ; images entre deux unites larguees (2 s)
 V_XMAX      equ 90              ; x + 12 : la valeur 90 = tout juste sorti par la droite ; 0 = tout juste sorti par la gauche
@@ -30,6 +29,7 @@ V_BDELAY    equ 23
 NBAR        equ 8
 BARSZ       equ 6               ; case du haut (2), coups, etat (1 bidon, 2 en flammes), phase de la flamme affichee
 EXPL_DATA   equ TRUCK_DATA+10*TIMG
+ROAD_BUF    equ #7A00           ; copie de la route sous le camion : TH lignes de 78 octets, 3 par page (#7A00-#7FFF, fin de la banque 7)
 
 m_veh:      push ix
             push iy
@@ -107,12 +107,14 @@ mv_tick:    ld a,(p_state)
             or a
             call z,mv_init
             call mv_flash
+            ld a,(frame)                ; les flammes : images impaires (8 bidons = 16 images = une phase) ; l'eau : images paires
+            rra                         ; (avant le camion : elles ne passent jamais par-dessus)
+            call c,mv_flames
             ld a,(veh_on)               ; mode 4 : bidons explosifs seulement (zone 5), pas de camion
             cp 4
             call nz,mv_truck
             call mv_contact
             call mv_fx
-            call mv_flames
             ld a,(frame)
             and 3
             ret nz
@@ -165,6 +167,9 @@ mv_late:    ld a,(v_ox)
 .e          ld a,(ix+E_STATE)
             or a
             jr z,.en
+            ld a,(frame)                ; pas traite a cette image : il ne s'est pas redessine, le camion est intact
+            cp (ix+E_LASTF)
+            jr nz,.en
             call mv_ovl
             call c,mv_sub
 .en         add ix,de
@@ -295,6 +300,7 @@ mv_init:    ld a,1
             ld bc,mv_vars_end-mv_vars-1
             ld (hl),0
             ldir
+            call mv_road
             ld a,#FF
             ld (v_ox),a
             ld a,V_HP
@@ -381,12 +387,9 @@ mv_truck:   ld a,(v_act)
             ld (v_ox),a
             ld a,40
             ld (v_dtim),a
-            xor a
-            ld (v_acc),a
             ret
-.run        ld a,(v_acc)
-            add a,V_SPEED
-            ld (v_acc),a
+.run        ld a,(frame)                ; 1 octet les images impaires (25 pas/s) ; l'eau, elle, s'anime les images paires (wtr_tick) :
+            rra                         ; les deux gros dessins ne tombent jamais dans la meme image
             jr nc,.mv                   ; (pas de pas cette image)
             ld a,(v_dir)
             or a
@@ -525,103 +528,197 @@ mv_draw:    call mv_image
             cp c
             jr c,.rest
             ld c,a
-.rest       ld a,c
+.rest       ld a,c                      ; (union vide : tout est hors de l'ecran)
             sub b
             jr z,.nodraw
-            jr c,.nodraw
-            ld d,a
-            ld a,(nw_hi)                ; camion encore visible : effacement et dessin ligne par ligne (peu de flicker)
-            ld hl,nw_lo
-            cp (hl)
-            jr z,.full
-            jr c,.full
-            ld a,b
-            ld (ud_x),a
-            ld a,d
-            ld (ud_w),a
-            ld a,1
-            ld (il_on),a
-            jr .nodraw
-.full       ld a,(v_y)
-            ld c,a
-            ld e,TH
-            call b1_restore
+            call nc,mv_comp
 .nodraw     ld a,(v_xo)
             ld (v_ox),a
             ld a,(v_y)
             ld (v_oy),a
-mv_paint:   ld a,(nw_hi)                ; le sprite : colonnes visibles [nw_lo, nw_hi)
+            ret
+
+; dessine le camion ET repare le decor autour, en une seule ecriture par octet : colonnes [B, C) de l'ecran, dont [nw_lo, nw_hi) pour le camion.
+;   Le decor vient de ROAD_BUF (copie de la route dans cette banque, mv_road) : plus de changement de banque a chaque ligne, plus de scintillement.
+;   SP lit l'image (paires masque / donnee) ; les interruptions sont retablies a chaque ligne.
+mv_comp:    ld a,b
+            ld (.x+1),a
+            ld (mc_st),a                ; ROAD_BUF + bord gauche
+            ld a,hi(ROAD_BUF)
+            ld (mc_st+1),a
+            ld a,(nw_hi)
             ld hl,nw_lo
             sub (hl)
-            ret z
-            ret c
-            ld (bl_n),a
-            ld a,(v_xo)                 ; decalage dans l'image : 2 x (bord gauche visible + 12 - x0) octets
+            jr z,.none
+            jr c,.none
+            ld d,a                      ; D = colonnes du camion
+            ld a,(hl)
+            sub b
+            ld (.n1+1),a
+            ld hl,nw_hi
+            ld a,c
+            sub (hl)
+            jr .go
+.none       ld d,0                      ; camion hors de l'ecran : le decor seulement
+            ld a,c
+            sub b
+            ld (.n1+1),a
+            xor a
+.go         ld (.n2+1),a
+            ld a,(v_of)                 ; IX = image + 2 x (bord gauche visible + TW - xo)
+            add a,a
+            ld c,a
+            ld b,0
+            ld hl,mv_sprtab
+            add hl,bc
+            ld a,(hl)
+            inc hl
+            ld h,(hl)
+            ld l,a
+            ld a,(v_xo)
             ld c,a
             ld a,(nw_lo)
             add a,TW
             sub c
             add a,a
             ld c,a
-            ld b,0
-            ld a,(v_of)
-            add a,a
-            ld e,a
-            ld d,0
-            ld hl,mv_sprtab
-            add hl,de
-            ld e,(hl)
-            inc hl
-            ld d,(hl)
-            ex de,hl
             add hl,bc
-            ex de,hl                    ; DE = source
-            ld a,2*TW
-            ld (bl_s),a
-            ld a,TH
-            ld (bl_h),a
-            ld a,(nw_lo)
-            ld b,a
+            push hl
+            pop ix
+            ld a,(v_fl)                 ; point d'entree dans la suite depliee : TW - D octets sautes
+            or a
+            ld hl,.f0
+            ld bc,.f1-.f0
+            jr z,.nf
+            ld hl,.w0                   ; flash : pixels opaques en blanc
+            ld bc,.w1-.w0
+.nf         ld a,TW
+            sub d
+            jr z,.en
+.em         add hl,bc
+            dec a
+            jr nz,.em
+.en         ld (.j+1),hl
+            ld (sp_save),sp
             ld a,(v_y)
-            ld c,a
-            ld hl,mv_blit
-            ld a,(v_fl)
-            or a
-            jr z,.q
-            ld hl,mv_blitw              ; flash : tous les pixels opaques en blanc
-.q          ld a,(il_on)
-            or a
-            jr nz,mv_il
-            jp (hl)
-
-; effacement (union des rectangles) et dessin, une ligne a la fois : le decor n'est visible qu'un instant par ligne
-mv_il:      ld (il_fn),hl
-            xor a
-            ld (il_on),a
-            ld a,TH
-            ld (il_n),a
-.l          push bc
-            push de
-            ld a,(ud_w)
-            or a
-            jr z,.nr
-            ld d,a
-            ld a,(ud_x)
-            ld b,a
-            ld e,1
-            call b1_restore
-.nr         pop de
+            ld iyl,a
+            ld iyh,TH
+.lp         ld h,hi(SCR_LO)
+            ld a,iyl
+            ld l,a
+            ld a,(hl)
+            inc h
+            ld h,(hl)
+.x          add a,0
+            ld l,a
+            jr nc,.x1
+            inc h
+.x1         ld de,(mc_st)               ; HL = ecran, DE = route
+.n1         ld b,0
+            inc b
+            dec b
+            jr z,.m
+.c1         ld a,(de)
+            ld (hl),a
+            inc e
+            inc hl
+            djnz .c1
+.m          di
+            ld sp,ix
+.j          jp .f0
+.f0         pop bc                      ; C = masque, B = donnee
+            ld a,(de)
+            and c
+            or b
+            ld (hl),a
+            inc hl
+            inc e
+.f1
+            repeat TW-1
             pop bc
-            ld a,1
-            ld (bl_h),a
-            ld hl,(il_fn)
-            call .j
-            ld hl,il_n
-            dec (hl)
+            ld a,(de)
+            and c
+            or b
+            ld (hl),a
+            inc hl
+            inc e
+            rend
+.e          ld sp,(sp_save)
+            ei
+.n2         ld b,0
+            inc b
+            dec b
+            jr z,.q
+.c2         ld a,(de)
+            ld (hl),a
+            inc e
+            inc hl
+            djnz .c2
+.q          ld bc,2*TW                  ; ligne suivante de l'image
+            add ix,bc
+            ld hl,mc_st                 ; ligne suivante de la route : 3 lignes de 80 octets par page
+            ld a,(hl)
+            sub 160
+            jr nc,.pg
+            add a,240
+            ld (hl),a
+            jr .nl
+.pg         ld (hl),a
+            inc hl
+            inc (hl)
+.nl         inc iyl
+            dec iyh
+            jp nz,.lp
+            ret
+.w0         pop bc
+            ld a,(de)
+            xor WHITE
+            and c
+            xor WHITE
+            ld (hl),a
+            inc hl
+            inc e
+.w1
+            repeat TW-1
+            pop bc
+            ld a,(de)
+            xor WHITE
+            and c
+            xor WHITE
+            ld (hl),a
+            inc hl
+            inc e
+            rend
+            jp .e
+
+; copie de la route (lignes V_Y0 a V_Y0 + TH - 1) dans ROAD_BUF, au debut de la mission : aucun sprite n'est encore sur l'ecran a cet endroit
+mv_road:    ld a,(veh_on)
+            and 7
+            cp 4
+            ret z                       ; (pas de camion)
+            ld bc,V_Y0                  ; B = x = 0, C = y
+            ld de,ROAD_BUF
+            ld a,TH
+.l          push af
+            push bc
+            call scr_addr
+            ld bc,78
+            push de
+            ldir
+            pop de
+            pop bc
+            inc c
+            ld a,e
+            add a,80
+            cp 240
+            jr nz,.s
+            xor a
+            inc d
+.s          ld e,a
+            pop af
+            dec a
             jr nz,.l
             ret
-.j          jp (hl)
-            ret                         ; le camion est prioritaire : rien ne le recouvre (mv_late)
 
 ; efface le camion (rectangle affiche) et reveille les ennemis dessous
 mv_erase:   ld a,(v_ox)
@@ -667,63 +764,92 @@ mv_wake:    ld c,a
             jr nz,.w
             ret
 
-; image masquee (paires masque / donnee, sans zigzag) : DE = source, B = x, C = y, bl_n octets par ligne, bl_h lignes, bl_s = pas de la source
-mv_blit:    push bc
+; image masquee (paires masque / donnee, sans zigzag) par-dessus l'ecran : DE = source, B = x, C = y, bl_n octets par ligne (11 au plus),
+;   bl_h lignes, bl_s = pas de la source.  mv_blitw : tous les pixels opaques (masque a 0) sont blancs.  Conserve IX
+mv_blitw:   ld hl,mb_w0
+            ld a,mb_w1-mb_w0
+            jr mv_blit0
+mv_blit:    ld hl,mb_f0
+            ld a,mb_f1-mb_f0
+mv_blit0:   push ix
             push de
-            call scr_addr
-            ex de,hl                    ; HL = source (masque, donnee), DE = ecran
-            ld a,(bl_n)
-            ld b,a
-.b          ld a,(de)
-            and (hl)
-            inc hl
-            or (hl)
-            inc hl
-            ld (de),a
-            inc de
-            djnz .b
-            pop de
-            ld a,(bl_s)
-            add a,e
+            pop ix
             ld e,a
-            jr nc,.n
-            inc d
-.n          pop bc
-            inc c
-            ld hl,bl_h
-            dec (hl)
-            jr nz,mv_blit
-            ret
-
-; comme mv_blit, mais tous les pixels opaques (masque a 0) sont blancs
-mv_blitw:   push bc
-            push de
-            call scr_addr
-            ld a,(bl_n)
+            ld d,0
+            ld a,b
+            ld (mb_x+1),a
+            ld a,TW                     ; point d'entree dans la suite depliee
             ld b,a
-.b          ld a,(de)
-            inc de
-            inc de
-            ld c,a                      ; masque
+            ld a,(bl_n)
+            sub b
+            jr z,.en
+.em         add hl,de
+            inc a
+            jr nz,.em
+.en         ld (mb_j+1),hl
+            ld a,(bl_s)
+            ld (mb_s+1),a
+            ld e,c                      ; E = ligne
+            ld a,(bl_h)
+            ld d,a                      ; D = lignes restantes
+            ld (sp_save),sp
+mb_l:       ld h,hi(SCR_LO)
+            ld l,e
+            ld a,(hl)
+            inc h
+            ld h,(hl)
+mb_x:       add a,0
+            ld l,a
+            jr nc,.x1
+            inc h
+.x1         di
+            ld sp,ix
+mb_j:       jp mb_f0
+mb_f0:      pop bc
+            ld a,(hl)
+            and c
+            or b
+            ld (hl),a
+            inc hl
+mb_f1:
+            repeat TW-1
+            pop bc
+            ld a,(hl)
+            and c
+            or b
+            ld (hl),a
+            inc hl
+            rend
+mb_e:       ld sp,(sp_save)
+            ei
+            ld a,ixl
+mb_s:       add a,0
+            ld ixl,a
+            jr nc,.n
+            inc ixh
+.n          inc e
+            dec d
+            jr nz,mb_l
+            pop ix
+            ret
+mb_w0:      pop bc
             ld a,(hl)
             xor WHITE
             and c
             xor WHITE
             ld (hl),a
             inc hl
-            djnz .b
-            pop de
-            ld a,(bl_s)
-            add a,e
-            ld e,a
-            jr nc,.n
-            inc d
-.n          pop bc
-            inc c
-            ld hl,bl_h
-            dec (hl)
-            jr nz,mv_blitw
-            ret
+mb_w1:
+            repeat TW-1
+            pop bc
+            ld a,(hl)
+            xor WHITE
+            and c
+            xor WHITE
+            ld (hl),a
+            inc hl
+            rend
+            jp mb_e
 
 ; larguer une unite : une place libre (a partir de la 3e : les deux premieres sont factices), devant le camion. Sortie : C = largue
 mv_drop:    ld a,(nb_wanted)
@@ -1350,6 +1476,9 @@ mv_fdraw:   ld a,d
             ld h,(iy+1)
             push de
             call b1_wtr
+            ld l,(iy+0)
+            ld h,(iy+1)
+            call mv_rsync
             pop de
             ld a,(iy+3)
             dec a
@@ -1358,9 +1487,67 @@ mv_fdraw:   ld a,d
             ld h,(iy+1)
             ld bc,16
             add hl,bc
+            push hl
             call b1_wtr
+            pop hl
+            call mv_rsync
 .top        pop hl
             ld (wtr_img),hl
+            ret
+
+; HL = case de la grille qui vient d'etre redessinee a l'ecran : si elle touche la route du camion, sa copie (ROAD_BUF) est mise a jour
+mv_rsync:   ld a,(veh_on)
+            and 7
+            cp 4
+            ret z                       ; (pas de camion)
+            ld a,l                      ; x = 6 x colonne
+            and 15
+            ld b,a
+            add a,a
+            add a,b
+            add a,a
+            ld b,a
+            ld a,l                      ; y = 8 x rangee
+            and #F0
+            rrca
+            sub 8
+            bit 0,h
+            jr z,.y
+            add a,128
+.y          ld c,a
+            ld d,8
+.l          ld a,c
+            sub V_Y0
+            cp TH
+            jr nc,.n                    ; cette ligne n'est pas sur la route
+            ld l,-1                     ; ligne de la copie : page = n / 3, decalage = 80 x (n mod 3)
+.d          inc l
+            sub 3
+            jr nc,.d
+            add a,3
+            ld h,a
+            add a,a
+            add a,a
+            add a,h
+            add a,a
+            add a,a
+            add a,a
+            add a,a
+            add a,b
+            ld e,a
+            ld a,l
+            add a,hi(ROAD_BUF)
+            push de
+            ld d,a
+            push bc
+            call scr_addr
+            ld bc,6
+            ldir
+            pop bc
+            pop de
+.n          inc c
+            dec d
+            jr nz,.l
             ret
 
 ; animation des flammes : un bidon par image (tour a tour), sauf si un ennemi est sur ses cases
@@ -1471,7 +1658,6 @@ v_act       ds 1                ; 0 hors de l'ecran, 1 en route
 v_xo        ds 1                ; x + 12 du camion (0 = tout juste sorti a gauche, 90 = a droite)
 v_y         ds 1
 v_dir       ds 1                ; 0 vers la droite, 1 vers la gauche
-v_acc       ds 1                ; cumul de vitesse
 v_ox        ds 1                ; xo affiche (#FF : rien)
 v_oy        ds 1
 v_of        ds 1                ; image affichee
@@ -1500,10 +1686,6 @@ v_fxs       ds 3*NFX
 v_bar       ds NBAR*BARSZ
 sb_x        ds 1
 sb_y        ds 1
-il_on       ds 1
-il_fn       ds 2
-il_n        ds 1
-ud_x        ds 1
-ud_w        ds 1
+mc_st       ds 2                ; mv_comp : debut de la ligne courante dans ROAD_BUF
 v_dm        ds 2                ; mode demo : images ecoulees
 mv_vars_end:

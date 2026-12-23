@@ -8,7 +8,7 @@ Entrees (dossier assets/) : PapiCPC_12x12.png, SoldatC++_12x12.png, TileSet1.png
 TileSet1Obstacle.png, Explosion12x12.png, Grenade_4x6.png, Balle2x6.png, ZoneTest.tmx
 Necessite Pillow (pip install pillow).
 """
-import os, re, sys
+import hashlib, os, re, subprocess, sys
 from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -117,90 +117,56 @@ HEART = [[0, 2, 2, 0, 0, 2, 2, 0],
 FONT_ORDER = "0123456789 ACEGIMNOPRSVUTFLD-HKZ!.Y+BQW"   # (X et % : plus utilises par le jeu, restent dans FONT pour le bandeau du menu)
 
 
-# ---------------------------------------------------------------- compression (format maison, proche de LZ4)
-#  sequence = jeton (nibble haut : octets litteraux, nibble bas : longueur de copie - 4 ; 15 = suite en octets,
-#  chacun ajoute jusqu'a un octet different de 255), les litteraux, puis decalage sur 2 octets (poids faible d'abord)
-#  et suite eventuelle de la longueur. Un decalage nul termine le flux.  Decompresseur : unpack (src/papicpc.asm).
-def lz_compress(data):
-    n = len(data); out = bytearray(); chains = {}
-    def ext(v):
-        b = bytearray()
-        while v >= 255: b.append(255); v -= 255
-        b.append(v); return b
-    def best(pos):
-        if pos + 4 > n: return (0, 0)
-        key = bytes(data[pos:pos + 4]); bl, bo = 0, 0
-        for cand in reversed(chains.get(key, [])):
-            if pos - cand > 65535: break
-            l = 0
-            while pos + l < n and data[cand + l] == data[pos + l]: l += 1
-            if l > bl: bl, bo = l, pos - cand
-        return (bl, bo)
-    mt = [(0, 0)] * (n + 1)
-    for i in range(n):
-        mt[i] = best(i)
-        if i + 4 <= n: chains.setdefault(bytes(data[i:i + 4]), []).append(i)
-    # parcours optimal (programmation dynamique) : cout en octets, litteral = 1, copie = 3 (jeton + decalage) + 1 par 255 de longueur > 19
-    INF = 1 << 60
-    cost = [INF] * (n + 1); cost[n] = 0; nxt = [None] * (n + 1)
-    for i in range(n - 1, -1, -1):
-        cost[i] = cost[i + 1] + 1; nxt[i] = (1, 0)
-        l, o = mt[i]
-        for L in range(4, l + 1):
-            c = cost[i + L] + 3 + (L - 4 - 15) // 255 + 1 if L - 4 >= 15 else cost[i + L] + 3
-            if c <= cost[i]: cost[i] = c; nxt[i] = (L, o)
-    def emit(lits, mlen, moff):
-        tok = (min(len(lits), 15) << 4) | (0 if mlen == 0 else min(mlen - 4, 15))
-        out.append(tok)
-        if len(lits) >= 15: out.extend(ext(len(lits) - 15))
-        out.extend(lits)
-        out.append(moff & 255); out.append(moff >> 8)
-        if mlen and mlen - 4 >= 15: out.extend(ext(mlen - 4 - 15))
-    i = 0; lit0 = 0
-    while i < n:
-        L, o = nxt[i]
-        if L == 1: i += 1; continue
-        emit(data[lit0:i], L, o); i += L; lit0 = i
-    emit(data[lit0:n], 0, 0)
-    return bytes(out)
+# ---------------------------------------------------------------- compression ZX0 (format d'Einar Saukas)
+#  C'est RASM qui compresse (directive INCZX0) : pas de compresseur en Python, trop lent.  Decompresseur : unpack (src/papicpc.asm).
+#  Le resultat est garde dans build/zx0cache : une zone ou un ecran inchange n'est pas recompresse d'un build a l'autre.
+def zx0_compress(data):
+    data = bytes(data)
+    d = os.path.join(BUILD, 'zx0cache'); fn = os.path.join(d, hashlib.sha1(data).hexdigest())
+    if not os.path.exists(fn):
+        os.makedirs(d, exist_ok=True)
+        open(fn + '.in', 'wb').write(data)
+        q = lambda x: x.replace(os.sep, '/')
+        open(fn + '.asm', 'w').write(" org 0\n inczx0 '%s'\n save '%s',0,$\n" % (q(fn + '.in'), q(fn + '.out')))
+        r = subprocess.run([os.environ.get('RASM', 'rasm'), fn + '.asm', '-o', fn + '.rasm'], capture_output=True, text=True, cwd=ROOT)
+        assert os.path.exists(fn + '.out'), 'RASM (v1.7 ou plus) est necessaire pour la compression ZX0 :\n' + r.stdout + r.stderr
+        comp = open(fn + '.out', 'rb').read()
+        assert zx0_decompress(comp)[0] == data
+        os.replace(fn + '.out', fn)
+        for e in ('.in', '.asm', '.rasm', '.sym'):
+            if os.path.exists(fn + e): os.remove(fn + e)
+    return open(fn, 'rb').read()
 
-def lz_decompress(comp, expect=None):
-    out = bytearray(); p = 0
-    def ln(v):
-        nonlocal p
-        if v == 15:
-            while True:
-                b = comp[p]; p += 1; v += b
-                if b != 255: break
+def zx0_decompress(comp):
+    """-> (donnees, avance maximale de l'ecriture sur la lecture)"""
+    out = bytearray(); p = 0; bits = 0; n = 0; off = 1; need = 0; last = 0
+    def bit():
+        nonlocal p, bits, n
+        if n == 0: bits = comp[p]; p += 1; n = 8
+        n -= 1
+        return (bits >> n) & 1
+    def elias(v=1, inv=0):
+        while bit() == 0: v = (v << 1) | (bit() ^ inv)
         return v
+    lits = True
     while True:
-        tok = comp[p]; p += 1
-        lit = ln(tok >> 4); out += comp[p:p + lit]; p += lit
-        off = comp[p] | (comp[p + 1] << 8); p += 2
-        if off == 0: break
-        m = ln(tok & 15) + 4
-        for _ in range(m): out.append(out[-off])
-    return bytes(out)
+        if lits:
+            l = elias(); out += comp[p:p + l]; p += l
+            if bit() == 0:                              # meme decalage
+                l = elias()
+                for _ in range(l): out.append(out[-off])
+                need = max(need, len(out) - p); lits = bit() == 0; continue
+        msb = elias(inv=1)                              # nouveau decalage
+        if msb == 256: return bytes(out), max(need, len(out) - p)
+        lsb = comp[p]; p += 1; off = msb * 128 - (lsb >> 1)
+        l = (1 if lsb & 1 else elias(2 | bit())) + 1 if not lsb & 1 else 2
+        for _ in range(l): out.append(out[-off])
+        need = max(need, len(out) - p); lits = bit() == 0
 
 def inplace_offset(comp, raw_len):
     """decalage P (octets apres le debut de la destination) ou placer les donnees compressees pour que le
-    decompresseur n'ecrase jamais ce qu'il n'a pas encore lu : produit <= consomme a chaque fin de sequence"""
-    p = 0; prod = 0; need = 0
-    def ln(v):
-        nonlocal p
-        if v == 15:
-            while True:
-                b = comp[p]; p += 1; v += b
-                if b != 255: break
-        return v
-    while True:
-        tok = comp[p]; p += 1
-        lit = ln(tok >> 4); p += lit; prod += lit
-        off = comp[p] | (comp[p + 1] << 8); p += 2
-        if off == 0: need = max(need, prod - p); break
-        prod += ln(tok & 15) + 4
-        need = max(need, prod - p)
-    assert prod == raw_len
+    decompresseur n'ecrase jamais ce qu'il n'a pas encore lu"""
+    out, need = zx0_decompress(comp); assert len(out) == raw_len
     return max(0, need) + 4
 
 # ---------------------------------------------------------------- disposition de la disquette
@@ -215,9 +181,10 @@ Z_ICON = Z_SPAWN + 32                  # 32 octets : tuile 8x8 de l'icone de mis
 NXS = 7                                # emplacements d'images supplementaires, dans la partie permanente (voir XSLOT_BASE) : 144 octets chacun
 XSLOT_BASE = 0x3000 - NXS * 144
 INTRO_LOAD = 0x4000                    # overlay des ecrans de mission et du bandeau
-INTRO_N = 4                            # secteurs de l'overlay des ecrans de mission
 MENU_LOAD = 0x5000                     # overlay du menu principal (lu sur la disquette)
-MENU_N = 18                            # secteurs reserves a l'overlay (code, titre, sprites de la poursuite)
+# Overlays (ecrans et banque 7) : compresses en ZX0 sur la disquette, lus UNE fois au demarrage a la fin de leur banque (#8000 - N x 512) puis decompresses sur place.
+#   N = secteurs reserves sur la disquette (tools/mkdisk.py verifie et dit quoi augmenter) ; ordre = ordre de lecture
+OVL_N = dict(menu=9, intro=9, gover=2, hof=5, boss=9)
 Z_SPR = Z_TILES + 40 * 48             # 2648 : les tuiles occupent toujours 40 emplacements
 
 # types d'unites : fiche de caracteristiques (le moteur ne connait plus que ces nombres)
@@ -362,7 +329,7 @@ ZONES = [
     #   dict(png='Boss.png', fw=36, fh=36, frames=4, x=30, y=110, walk=True)   image(s) cote a cote, fw x fh pixels (paire, 80 pixels maxi), 1, 2 ou 4 images
     #   dict(tiles=[[8, 9, 10], [12, 13, 14]], x=4, y=110)                       bloc de tuiles du decor (12 x 8 pixels), numeros du TileSet
     # x en octets (2 pixels ; defaut : centre), y en lignes (defaut : sous le texte), walk=True : arrive de la gauche avec les ennemis ;
-    # les images fixes passent devant ; show_units=False supprime les ennemis automatiques. Chaque image fait grossir l'overlay (INTRO_N automatique).
+    # les images fixes passent devant ; show_units=False supprime les ennemis automatiques. Chaque image fait grossir l'overlay (voir OVL_N).
 
 ]
 if os.environ.get('PAPI_TEST_GREN'):           # essai : la mission 1 devient 'tuer 15 ennemis : 60% soldats, 20% officiers, 20% grenadiers' (RUN"PAPICPC", touche + du menu de test)
@@ -739,14 +706,11 @@ def build_menu():
     build_hof(title_rows)
 
 HOF_INIT = [('Vetea', 9000), ('ShiningBZH', 7500), ('Fonzie', 6666), ('Kaot', 5000), ('Touko', 2500), ('Nessia', 1000), ('VBT', 500)]
-HOF_N = 10                            # secteurs reserves a l'overlay du Hall of Fame (code, titre, police, cercles)
 VOICE_OFF = 0x1C00                     # limite du code de la banque 7 (boss, vehicules, officiers, grenadiers, snipers) : les images des camions suivent (la voix numerisee a ete retiree)
 VOICE_LEN = 0
 VOICE_FR = 0
 os.makedirs(os.path.join(ROOT, 'build'), exist_ok=True)
 TRUCK_OFF = VOICE_OFF + VOICE_LEN   # images des camions : apres la voix (banque 7)
-BOSS_N = 10                            # secteurs de la banque 7 SUR LA DISQUETTE : l'image (code, voix, camions : 16 Ko au plus) y est compressee (mkdisk.py) et decompressee au demarrage
-BOSS_PAD = 0x4000 - BOSS_N * 512                      # elle est lue en BOSS_LOAD + BOSS_PAD (derniers 8 Ko de la fenetre) puis decompressee sur place
 
 def build_trucks():
     """build/trucks.bin : images masquees 24 x 24 (12 octets x 24 lignes, paires masque/donnee : 576 octets) des vehicules.
@@ -924,13 +888,7 @@ def intro_items():
 
 JINGLE_BYTES = 1200 + 1400 + 1000      # (+ jingles de victoire de zone)
 JV_UNUSED = 0      # place reservee pour le jingle de depart de niveau (verifiee par l'assert de l'assemblage)
-def intro_sectors():
-    per, blobs = intro_items()
-    return max(4, -(-(2600 + 200 * max(0, len(ZONES) - 23) + JINGLE_BYTES + sum(len(d) for _, d in blobs)) // 512))
-
 def main():
-    global INTRO_N
-    INTRO_N = intro_sectors()
     os.makedirs(BUILD, exist_ok=True)
     papi = load('PapiCPC_12x12.png'); expl = load_expl()
     gren = load('Grenade_4x6.png'); ball = load('Balle2x6.png'); ecl = load('EclatBalle_4x6.png')
@@ -979,13 +937,13 @@ def main():
         f.write('CRATE_IMG equ #%04X\ncrate_frame: dw CRATE_IMG\n' % ptr['crate'][0])
     # ---- cover (compressee), zones (compressees, sur place)
     cover, cpal, order = build_cover()
-    ccomp = lz_compress(cover); assert lz_decompress(ccomp) == cover
+    ccomp = zx0_compress(cover)
     cfile = pad_sectors(ccomp)
     with open(os.path.join(ROOT, 'src', 'cover.inc'), 'w') as f:
         f.write('; --- genere par tools/convert.py ---\ncover_pal:  ; 16 encres + bordure (numeros materiels)\n')
         db(f, cpal)
     logo, lpal, lorder = build_cover('Logo.png')
-    lcomp = lz_compress(logo); assert lz_decompress(lcomp) == logo
+    lcomp = zx0_compress(logo)
     lfile = pad_sectors(lcomp)
     with open(os.path.join(ROOT, 'src', 'cover.inc'), 'a') as f:
         f.write('logo_pal:   ; logo du studio (affiche avant la cover)\n')
@@ -993,50 +951,32 @@ def main():
         f.write('logo_text:  ; "%s" : 10 lignes de (adresse ecran, 32 octets)\n' % PRES_TEXT)
         for ad, data in build_logo_text(lorder):
             f.write(' dw #%04X\n' % ad); db(f, data, 32)
-    trk = COVER_TRK
-    layout = {'cover': dict(track=trk, data=len(cfile))}
+    layout = {}; pos = COVER_TRK * 9                    # tout est range a la suite, secteur par secteur (le chargeur sait partir d'un secteur quelconque)
+    def place(name, nsec):
+        nonlocal pos
+        t, sc = divmod(pos, 9); layout[name] = dict(track=t, sector=sc, data=nsec * 512); pos += nsec
+        return t, sc
+    cover_n, logo_n = len(cfile) // 512, len(lfile) // 512
+    logo_trk, logo_sec = place('logo', logo_n); cover_trk, cover_sec = place('cover', cover_n)      # (dans l'ordre de lecture au demarrage)
     open(os.path.join(BUILD, 'cover.bin'), 'wb').write(cfile)
-    cover_trk, cover_n = trk, len(cfile) // 512
-    trk += (cover_n + 8) // 9
-    layout['logo'] = dict(track=trk, data=len(lfile))
     open(os.path.join(BUILD, 'logo.bin'), 'wb').write(lfile)
-    logo_trk, logo_n = trk, len(lfile) // 512
-    trk += (logo_n + 8) // 9
+    ovl_pos = {k: place(k, n) for k, n in OVL_N.items()}
     zdir = []; info = []
-    zpos = trk * 9                                   # les zones sont rangees a la suite, secteur par secteur (le chargeur sait partir d'un secteur quelconque)
     for zi, z in enumerate(ZONES):
         raw, nspr, ntil, slot_types = build_zone(z)
-        comp = lz_compress(raw); assert lz_decompress(comp) == raw
+        comp = zx0_compress(raw)
         pad = inplace_offset(comp, len(raw)); zf = pad_sectors(comp)
         load_addr = ZSTAGE + pad
         assert load_addr + len(zf) <= 0x8000, 'zone %d : trop volumineuse pour la zone de preparation' % zi
         open(os.path.join(BUILD, '%s.bin' % z['name']), 'wb').write(zf)
         open(os.path.join(BUILD, '%s.raw' % z['name']), 'wb').write(raw)
-        trk, zsec = divmod(zpos, 9)
+        trk, zsec = place(z['name'], len(zf) // 512)
         zdir.append((trk, zsec, len(zf) // 512, load_addr))
-        layout[z['name']] = dict(track=trk, sector=zsec, data=len(zf))
         info.append('zone %d (%s) : %d -> %d octets (%d secteurs, piste %d), %d tuiles, %d images d unites, types %s, couverture : places %s' % (
             zi + 1, z['name'], len(raw), len(comp), len(zf) // 512, trk, ntil, nspr, slot_types[:z['units']], [i for i in range(z['units']) if raw[16 + 60 + i] & 2]))
-        zpos += len(zf) // 512
-    trk = (zpos + 8) // 9
-    layout['menu'] = dict(track=trk, data=MENU_N * 512)         # overlay du menu : build/menu.bin (ecrit par RASM)
-    menu_trk = trk
-    trk += (MENU_N + 8) // 9
-    layout['intro'] = dict(track=trk, data=INTRO_N * 512)       # overlay des ecrans de mission : build/intro.bin
-    intro_trk = trk
-    trk += (INTRO_N + 8) // 9
     import mkmusic
     gf, gb = mkmusic.build_raw('MusiqueGameOver_AY.vgm', 'game over', os.path.join(ROOT, 'src', 'jingle_gameover.asm'), 'go')
-    GO_N = -(-(400 + gb) // 512)
-    layout['gover'] = dict(track=trk, data=GO_N * 512)          # overlay du game over : build/gover.bin
-    gover_trk = trk
-    print('jingle de game over : %d images, %d octets, %d secteurs' % (gf, gb, GO_N))
-    trk += (GO_N + 8) // 9
-    layout['hof'] = dict(track=trk, data=HOF_N * 512)           # overlay du Hall of Fame : build/hof.bin
-    hof_trk = trk
-    trk += (HOF_N + 8) // 9
-    layout['boss'] = dict(track=trk, data=BOSS_N * 512)         # code du boss (banque 7) : build/boss.bin
-    boss_trk = trk
+    print('jingle de game over : %d images, %d octets' % (gf, gb))
     json.dump(layout, open(os.path.join(BUILD, 'layout.json'), 'w'))
     build_menu()
     build_trucks()
@@ -1053,12 +993,15 @@ def main():
     build_access()
     with open(os.path.join(ROOT, 'src', 'layout.inc'), 'w') as f:
         f.write('; --- genere par tools/convert.py : disposition de la disquette et de la zone de preparation ---\n')
-        f.write('COVER_TRK    equ %d\nCOVER_SEC    equ 0\nCOVER_N      equ %d\nCOVER_LOAD   equ #%04X\n' % (cover_trk, cover_n, COVER_LOAD))
-        f.write('LOGO_TRK     equ %d\nLOGO_N       equ %d\n' % (logo_trk, logo_n))
+        f.write('COVER_TRK    equ %d\nCOVER_SEC    equ %d\nCOVER_N      equ %d\nCOVER_LOAD   equ #%04X\n' % (cover_trk, cover_sec, cover_n, COVER_LOAD))
+        f.write('LOGO_TRK     equ %d\nLOGO_SEC     equ %d\nLOGO_N       equ %d\n' % (logo_trk, logo_sec, logo_n))
         f.write('NZONES       equ %d\nZSTAGE       equ #%04X\n' % (len(ZONES), ZSTAGE))
         f.write('Z_SPAWN      equ %d\nZ_TILEMAP    equ %d\nZ_TKIND      equ %d\nZ_FRAMES     equ %d\nZ_TILES      equ %d\nZ_SPR        equ %d\n' % (Z_SPAWN, Z_TILEMAP, Z_TKIND, Z_FRAMES, Z_TILES, Z_SPR))
         f.write('TILE_BASE    equ #%04X\nZSPR_DST     equ #%04X\nZSPR_C       equ %d\nWHITE        equ #%02X\n' % (slot_addr(SLOT0_ZONE - 1), slot_addr(SLOT0_ZONE), SPRSLOT - SLOT0_ZONE % SPRSLOT, enc(13, 13)))
-        f.write('MENU_TRK     equ %d\nMENU_N       equ %d\nMENU_LOAD    equ #%04X\nINTRO_TRK    equ %d\nINTRO_N      equ %d\nINTRO_LOAD   equ #%04X\nGO_TRK       equ %d\nGO_N         equ %d\nGO_LOAD      equ #5400\nHOF_TRK      equ %d\nHOF_N        equ %d\nHOF_LOAD     equ #4000\nBOSS_TRK     equ %d\nBOSS_N       equ %d\nBOSS_LOAD    equ #4000\nVOICE_FR     equ %d\nVOICE_OFF    equ #%X\nVOICE_LEN    equ %d\nTRUCK_OFF    equ #%X\nBOSS_PAD     equ #%X\n' % (menu_trk, MENU_N, MENU_LOAD, intro_trk, INTRO_N, INTRO_LOAD, gover_trk, GO_N, hof_trk, HOF_N, boss_trk, BOSS_N, VOICE_FR, VOICE_OFF, VOICE_LEN, TRUCK_OFF, BOSS_PAD))
+        for k, pre in (('menu', 'MENU'), ('intro', 'INTRO'), ('gover', 'GO'), ('hof', 'HOF'), ('boss', 'BOSS')):
+            f.write('%s_TRK equ %d\n%s_SEC equ %d\n%s_N equ %d\n' % (pre, ovl_pos[k][0], pre, ovl_pos[k][1], pre, OVL_N[k]))
+        f.write('MENU_LOAD    equ #%04X\nINTRO_LOAD   equ #%04X\nGO_LOAD      equ #5400\nHOF_LOAD     equ #4000\nBOSS_LOAD    equ #4000\n' % (MENU_LOAD, INTRO_LOAD))
+        f.write('VOICE_FR     equ %d\nVOICE_OFF    equ #%X\nVOICE_LEN    equ %d\nTRUCK_OFF    equ #%X\n' % (VOICE_FR, VOICE_OFF, VOICE_LEN, TRUCK_OFF))
         f.write('XSLOT_BASE   equ #%04X\nNXS          equ %d\nZ_ICON       equ %d\n' % (XSLOT_BASE, NXS, Z_ICON))
         f.write('tiles        equ ZSTAGE+Z_TILES\ntilemap      equ ZSTAGE+Z_TILEMAP\ntkind        equ ZSTAGE+Z_TKIND\n')
     with open(os.path.join(ROOT, 'src', 'zones.inc'), 'w') as f:

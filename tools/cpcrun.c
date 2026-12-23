@@ -193,6 +193,7 @@ int main(int argc, char** argv) {
         }
         else if (!strncmp(c, "sync", 4)) { for (int i = 0; i < 20000000 && !(sys.cpu.pc >= idle_lo && sys.cpu.pc <= idle_hi); i++) cpc_exec(&sys, 4); }
         else if (!strncmp(c, "dump:", 5)) { FILE* f = fopen(v, "wb"); for (unsigned a_ = 0; a_ < 0x10000; a_++) fputc(mem_rd(&sys.mem, a_), f); fclose(f); }
+        else if (!strncmp(c, "ram:", 4)) { FILE* f = fopen(v, "wb"); fwrite(sys.ram, 1, sizeof(sys.ram), f); fclose(f); }
         else if (!strncmp(c, "poke:", 5)) { unsigned ad = strtol(v, &p, 16); mem_wr(&sys.mem, ad, (uint8_t)strtol(p + 1, 0, 0)); }
         else if (!strncmp(c, "peek:", 5)) {
             unsigned ad = strtol(v, &p, 16), n = strtol(p + 1, 0, 0);

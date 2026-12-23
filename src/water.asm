@@ -21,12 +21,11 @@
 ;==============================================================================
 WTR_Z0      equ #0000                   ; bloc 1b (wtr_frame) : vecteurs RST inutilises, pour liberer de la pile
 WTR_HI      equ #39A0                   ; bloc 2 (wtr_draw) : trou libre de la grille (#39A0-#39FF)
-WTR_LO      equ #31E3                   ; bloc 3 (wtr_load) : trou libre des tables (#31E3-#31FF ; lz_off occupe #31E1-#31E2)
-wtr_img     equ #31D8                   ; variables : 7 octets recopies de l'en-tete de zone (hdr[88..94]) + wtr_n
+WTR_LO      equ #31E3                   ; bloc 3 (wtr_load) : trou libre des tables (#31E3-#31FF)
+wtr_img     equ #31D8                   ; variables : 7 octets recopies de l'en-tete de zone (hdr[88..94])
 wtr_buf     equ #31DA
 wtr_ptr     equ #31DC
 wtr_in      equ #31DE
-wtr_n       equ #31DF
 WTR_SCAN    equ 32                      ; cases de la grille examinees par image (384 cases : un balayage en 12 images)
 WTR_MAXD    equ 3                       ; cases redessinees au plus par image
 WSLOW_X     equ 36                      ; PSPEED_X x 0,40
@@ -159,9 +158,19 @@ wtr_frame:
             pop hl
             ret
 
+; changements de banque en un octet (RST) : #28 = la banque 7 (boss, vehicules...) en #4000, #30 = le miroir.  Detruisent BC, conservent AF
+            assert $<=#0028
+            ds #0028-$
+            ld bc,#7F00+CFG_BOSS
+            out (c),c
+            ret
+            ds #0030-$
+            ld bc,#7F00+GAME_CFG
+            out (c),c
+            ret
 wz0_end:
 water_z0_len equ wz0_end-wz0_start
-            assert wz0_end<=#0038       ; (#0000-#0037 : vecteurs RST du micrologiciel, inutilises ; #0038 = l'interruption)
+            assert wz0_end<=#0038       ; (#0000-#0037 : vecteurs RST du micrologiciel ; #0038 = l'interruption)
 
             org WTR_HI,water_src+water_zp_len+water_z0_len
 whi_start:
@@ -210,8 +219,7 @@ wtr_draw:
             pop de
             pop hl
             res 7,d                     ; puis miroir
-.cp         ld a,8
-            ld (wtr_n),a
+.cp         ld bc,8*256+255             ; B = lignes ; C : les 48 LDI ne debordent jamais dans B
 .ln         push de
             repeat 6
               ldi
@@ -220,10 +228,7 @@ wtr_draw:
             ld a,d                      ; ligne suivante (une rangee de tuiles = une rangee de caracteres : jamais de retenue)
             add a,8
             ld d,a
-            ld a,(wtr_n)
-            dec a
-            ld (wtr_n),a
-            jr nz,.ln
+            djnz .ln
             ret
 whi_end:
 water_hi_len equ whi_end-whi_start

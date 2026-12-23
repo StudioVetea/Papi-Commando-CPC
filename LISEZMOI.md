@@ -421,7 +421,7 @@ les espaces sont tapés comme des touches Espace et valident l'écran de la cove
 
 ## v14 : chargement compressé, plusieurs zones, types d'unités, Général C++
 
-**Chargement plus rapide.** La cover et chaque zone sont compressées (format maison proche de LZ4, `lz_compress` dans
+**Chargement plus rapide.** (Depuis la v83 : ZX0, voir plus haut.) La cover et chaque zone sont compressées (format maison proche de LZ4, `lz_compress` dans
 `tools/convert.py`, décompresseur `unpack` d'une centaine d'octets). Cover : 16384 -> 5279 octets (11 secteurs au lieu de 32) ;
 zone 1 : 10712 -> 4228 octets (9 secteurs au lieu de 21). Deux fois et demie moins de secteurs à lire. La zone est lue
 **sur place** : les données compressées sont posées à la fin de la zone de préparation, de façon que le décompresseur
@@ -1077,6 +1077,12 @@ ghost.py (mission du boss, 8 et 12 places) : 0 octet fantôme, 0 octet faux.
 ### v73 : les bidons explosifs sont des abris
 - Un ennemi peut maintenant se mettre **a couvert derriere un bidon** (case #17) comme derriere un mur rouge : `cover_seek` et le test de couverture de `enemy_think` acceptent la case #16 (bits 1, 2 et 4) en plus du mur (2) ; une caserne (bit 2 seul) reste exclue. Il tire a travers son bidon comme a travers un mur ; si le bidon explose, l'abri disparait (aux risques et perils du tireur).
 - Fluidite : 50,1 fps (bot, 2 graines).
+
+### v83 : optimisations (aucun changement de regles)
+- **Zone 4 (camions) fluide** : le camion est compose avec le decor en une seule ecriture par octet, depuis une copie de la route gardee dans la banque 7 (`ROAD_BUF`, `mv_comp`, `mv_road`, `mv_rsync`), au lieu d'etre efface puis redessine ligne par ligne avec deux changements de banque a chaque ligne. Images de plus de 20 ms : 5,3 % -> 1,3 % (16 parties simulees par version) ; les ennemis sont mis a jour 25 % plus souvent. Camion et flammes se dessinent les images impaires, l'eau les images paires. Un ennemi non redessine ne fait plus repeindre le camion.
+- **Disquette : 35 pistes au lieu de 48** : compression ZX0 (faite par RASM, `INCZX0` : il faut RASM 1.7 ou plus) a la place du format maison ; les ecrans (menu, missions, game over, scores) sont compresses aussi. La disquette tient de nouveau dans les 42 pistes d'un lecteur 3 pouces. Taille reservee aux ecrans : `OVL_N` (convert.py) ; `mkdisk.py` dit laquelle augmenter si besoin.
+- **Memoire permanente : 96 octets liberes** (elle etait pleine) : decompresseur plus court, changements de banque par `RST #28` (banque 7) et `RST #30` (miroir).
+- **Compilation : 4 min 38 -> quelques secondes** (resultats de compression gardes dans `build/zx0cache`).
 
 ### v82 : balles des snipers +10 %
 - **Snipers** : leurs balles vont 10 % plus vite (SBUL_SPEED 97 -> 107). Le boss Helmut, qui tire avec la meme balle, est concerne aussi.

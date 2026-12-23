@@ -1010,3 +1010,4 @@ sn_mod:     ld a,ixl
 
             assert $<=CODE_MAX                  ; (les images des vehicules sont ajoutees apres le code par tools/mkdisk.py : build/boss_code.bin + trucks.bin)
 TRUCK_DATA  equ BOSS_LOAD+TRUCK_OFF
+            assert EXPL_DATA+200<=ROAD_BUF

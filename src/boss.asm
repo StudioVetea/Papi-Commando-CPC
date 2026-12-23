@@ -24,30 +24,23 @@ BK_HH     equ 12              ; hauteur d'une moitie de sprite
 ;   remis que depuis la memoire permanente (une instruction OUT executee dans la fenetre changerait le code sous le
 ;   processeur) : le code de la banque 7 rend donc la main au moteur par bk_to_next / bk_to_absent2 / bk_to_draw.
 CFG_BOSS    equ #C7
-boss_tick:  ld bc,#7F00+CFG_BOSS
-            out (c),c
+boss_tick:  rst #28
             call m_boss_tick
             jr bk_back
-bk_unhead:  ld bc,#7F00+CFG_BOSS
-            out (c),c
+bk_unhead:  rst #28
             call m_bk_unhead
             jr bk_back
-bk_grenade: ld bc,#7F00+CFG_BOSS
-            out (c),c
+bk_grenade: rst #28
             call m_bk_grenade
             jr bk_back
-hud_kills:  ld bc,#7F00+CFG_BOSS
-            out (c),c
+hud_kills:  rst #28
             call m_hud_kills
-bk_back:    ld bc,#7F00+GAME_CFG
-            out (c),c
+bk_back:    rst #30
             ret
-gr_call:    ld bc,#7F00+CFG_BOSS        ; officiers et grenadiers : A = fonction de gr_mod (banque 7) ; IX et IY conserves
-            out (c),c
+gr_call:    rst #28        ; officiers et grenadiers : A = fonction de gr_mod (banque 7) ; IX et IY conserves
             call gr_mod
             jr bk_back
-sn_call:    ld bc,#7F00+CFG_BOSS        ; sniper : sn_mod (banque 7) ; IX et IY conserves, A = action (voir sn_run)
-            out (c),c
+sn_call:    rst #28        ; sniper : sn_mod (banque 7) ; IX et IY conserves, A = action (voir sn_run)
             call sn_mod
             jr bk_back
 ; zone 4 (vehicules) : A = fonction (1 image du vehicule, 2 balle de Papi, 3 explosion de grenade, 4 bidon touche), IX et HL conserves ; le code est dans la banque 7 (m_veh)
@@ -56,68 +49,54 @@ veh_if:     ld c,a                      ; comme veh_call, mais seulement dans un
             or a
             ret z
             ld a,c
-veh_call:   ld bc,#7F00+CFG_BOSS
-            out (c),c
+veh_call:   rst #28
             call m_veh
             jr bk_back
 ; le module (banque 7) ne voit pas le miroir : ces deux rampes remettent la banque 1 le temps d'un appel (le retour dans la banque 7 se fait d'ici)
 b1_restore: push bc                     ; B = x, C = y, D = largeur, E = hauteur : le decor revient sur ce rectangle
-            ld bc,#7F00+GAME_CFG
-            out (c),c
+            rst #30
             pop bc
             call restore_xy
-            ld bc,#7F00+CFG_BOSS
-            out (c),c
+            rst #28
             ret
 b1_kill:    push bc                     ; HL = routine de papicpc (enemy_killed, enemy_kill_now...) appelee en config normale, BC conserve
-            ld bc,#7F00+GAME_CFG
-            out (c),c
+            rst #30
             call .j
-            ld bc,#7F00+CFG_BOSS
-            out (c),c
+            rst #28
             pop bc
             ret
 .j          jp (hl)
-b1_wtr:     ld bc,#7F00+GAME_CFG        ; HL = case de la grille, E = 16 x image : dessine une image de la tuile (ecran et miroir, voir wtr_draw)
-            out (c),c
+b1_wtr:     rst #30        ; HL = case de la grille, E = 16 x image : dessine une image de la tuile (ecran et miroir, voir wtr_draw)
             call wtr_draw
-            ld bc,#7F00+CFG_BOSS
-            out (c),c
+            rst #28
             ret
 bk_killed:  push bc                     ; (conserve BC)
-            ld bc,#7F00+CFG_BOSS
-            out (c),c
+            rst #28
             call m_bk_killed
-            ld bc,#7F00+GAME_CFG
-            out (c),c
+            rst #30
             pop bc
             ret
 bk_absent:  push bc
-            ld bc,#7F00+CFG_BOSS
-            out (c),c
+            rst #28
             pop bc
             jp m_bk_absent
 bk_head:    push bc
-            ld bc,#7F00+CFG_BOSS
-            out (c),c
+            rst #28
             pop bc
             jp m_bk_head
 
 ; sorties du code de la banque 7 vers le moteur : le miroir revient (depuis la memoire permanente), BC reste intact
 bk_to_next: push bc
-            ld bc,#7F00+GAME_CFG
-            out (c),c
+            rst #30
             pop bc
             jp enemy_next
 bk_to_absent2:
             push bc
-            ld bc,#7F00+GAME_CFG
-            out (c),c
+            rst #30
             pop bc
             jp enemy_absent2
 bk_to_draw: push bc
-            ld bc,#7F00+GAME_CFG
-            out (c),c
+            rst #30
             pop bc
             jp enemy_draw
 

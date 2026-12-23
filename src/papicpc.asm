@@ -58,8 +58,6 @@ slot_hp0    equ #3030          ; points de vie au depart
 slot_gren   equ #303C          ; 1 = lance des grenades
 slot_hp     equ #3048          ; points de vie restants
 general_frames equ #3190        ; 3e table d'images (72 octets)
-lz_tok      equ #31E0          ; variables du decompresseur
-lz_off      equ #31E1
 slot_flash  equ #3054          ; clignotement blanc restant (images) de chaque place : 12 octets
 white_buf   equ #3770          ; image blanche de l'ennemi qui clignote (144 octets, zone libre #3000-#31FF)
 FLASH_N     equ 10             ; duree du clignotement blanc apres un tir qui ne tue pas (images)
@@ -592,62 +590,50 @@ load_data:  ld (ld_trk),a
             jr nz,.next
             ret
 
-; decompresseur (format de tools/convert.py, proche de LZ4) : HL = source, DE = destination
-unpack:
-.tok        ld a,(hl)
-            inc hl
-            ld (lz_tok),a
-            rrca
-            rrca
-            rrca
-            rrca
-            and 15
-            call lz_len                 ; BC = nombre de litteraux
-            ld a,b
-            or c
-            jr z,.nl
+; decompresseur ZX0 (Einar Saukas et Urusergi, version "standard") : HL = source, DE = destination
+unpack:     ld bc,#FFFF                 ; decalage par defaut : 1
+            push bc
+            inc bc
+            ld a,#80
+.lit        call .elias                 ; nombre de litteraux
             ldir
-.nl         ld c,(hl)                   ; decalage de la copie (0 = fin)
-            inc hl
-            ld b,(hl)
-            inc hl
-            ld a,b
-            or c
-            ret z
-            ld (lz_off),bc
-            ld a,(lz_tok)
-            and 15
-            call lz_len
-            ld a,c
-            add a,4
-            ld c,a
-            jr nc,.m4
-            inc b
-.m4         push hl                     ; source
-            ld hl,(lz_off)
-            push de
-            ex de,hl                    ; HL = destination, DE = decalage
-            or a
-            sbc hl,de                   ; HL = octets deja ecrits a recopier
-            pop de
+            add a,a                     ; suite : meme decalage, ou nouveau ?
+            jr c,.new
+            call .elias                 ; longueur
+.copy       ex (sp),hl                  ; la source va sur la pile, le decalage revient
+            push hl
+            add hl,de
             ldir
             pop hl
-            jr .tok
-lz_len:     ld c,a                      ; A = quartet ; si 15, des octets de suite s'ajoutent (tant qu'ils valent 255)
-            ld b,0
-            cp 15
-            ret nz
-.e          ld a,(hl)
+            ex (sp),hl
+            add a,a                     ; suite : litteraux, ou nouveau decalage ?
+            jr nc,.lit
+.new        pop bc                      ; (l'ancien decalage)
+            ld c,#FE
+            call .eloop                 ; poids fort du nouveau
+            inc c
+            ret z                       ; marque de fin
+            ld b,c
+            ld c,(hl)                   ; poids faible
             inc hl
-            push af
-            add a,c
-            ld c,a
-            jr nc,.n
-            inc b
-.n          pop af
-            inc a
-            jr z,.e
-            ret
+            rr b
+            rr c
+            push bc
+            ld bc,1
+            call nc,.eback              ; longueur
+            inc bc
+            jr .copy
+.elias      inc c                       ; nombre code en Elias gamma entrelace
+.eloop      add a,a
+            jr nz,.eskip
+            ld a,(hl)
+            inc hl
+            rla
+.eskip      ret c
+.eback      add a,a
+            rl c
+            rl b
+            jr .eloop
 
 ; charge la zone zone_cur : lecture (compressee, sur place), decompression dans ZSTAGE, puis on la range :
 ; parametres, caracteristiques des places d'ennemis, points d'apparition, tables d'images et sprites des unites
@@ -5404,7 +5390,7 @@ boot:
             jp nz,no128
             call fdc_on                 ; le moteur reste en marche : la zone se chargera des l'appui sur tir
             ld a,LOGO_TRK               ; --- le logo du studio, puis "PRESENTS" avec le jingle de fin de mission
-            ld b,0
+            ld b,LOGO_SEC
             ld de,LOGO_N
             ld hl,COVER_LOAD
             call load_data
@@ -5535,41 +5521,49 @@ ovlb_load:  ld hl,OVLB+(ovlb_tab-ovlb_src)
             inc hl
             ld b,#7F
             out (c),a                   ; la banque de l'overlay apparait en #4000
-            ld a,(hl)                   ; piste
+            ld c,(hl)                   ; piste
             inc hl
+            ld b,(hl)                   ; premier secteur
+            inc hl
+            ld e,(hl)                   ; nombre de secteurs (compresses)
+            ld d,0
+            inc hl
+            push hl                     ; (suite de la table : adresse de l'overlay)
+            ld a,#40                    ; lu a la fin de la banque : #8000 - n x 512
+            sub e
+            add a,a
+            ld h,a
+            ld l,d
+            ld a,c
+            push hl
+            call load_data
+            pop bc                      ; BC = donnees compressees
+            pop hl
             ld e,(hl)
             inc hl
-            ld d,(hl)                   ; secteurs
+            ld d,(hl)
             inc hl
-            ld c,(hl)
-            inc hl
-            ld b,(hl)                   ; adresse de chargement
-            inc hl
-            push hl                     ; suite de la table
+            push hl
             ld h,b
             ld l,c
-            ld b,0                      ; a partir du secteur 0 de la piste
-            call load_data
+            call unpack                 ; decompressees sur place
             pop hl
             ld a,l
             cp (OVLB+(ovlb_tab_end-ovlb_src))&255
             jr nz,.lo
-            ld hl,BOSS_LOAD+BOSS_PAD    ; la banque 7 est encore en #4000 : son image (compressee, lue en dernier) est decompressee sur place
-            ld de,BOSS_LOAD
-            call unpack
             ld bc,#7F00+GAME_CFG        ; le miroir revient
             out (c),c
             jp fdc_off                  ; le moteur s'arrete : plus de lecture avant la premiere zone
-ovlb_tab:   db CFG_MENU,MENU_TRK
-            dw MENU_N,MENU_LOAD
-            db CFG_INTRO,INTRO_TRK
-            dw INTRO_N,INTRO_LOAD
-            db CFG_GO,GO_TRK
-            dw GO_N,GO_LOAD
-            db CFG_HOF,HOF_TRK
-            dw HOF_N,HOF_LOAD
-            db CFG_BOSS,BOSS_TRK
-            dw BOSS_N,BOSS_LOAD+BOSS_PAD
+ovlb_tab:   db CFG_MENU,MENU_TRK,MENU_SEC,MENU_N
+            dw MENU_LOAD
+            db CFG_INTRO,INTRO_TRK,INTRO_SEC,INTRO_N
+            dw INTRO_LOAD
+            db CFG_GO,GO_TRK,GO_SEC,GO_N
+            dw GO_LOAD
+            db CFG_HOF,HOF_TRK,HOF_SEC,HOF_N
+            dw HOF_LOAD
+            db CFG_BOSS,BOSS_TRK,BOSS_SEC,BOSS_N
+            dw BOSS_LOAD
 ovlb_tab_end:
 ovlb_end:
             assert ovlb_end-ovlb_src<=#E0
@@ -5718,7 +5712,6 @@ prog_end:
 menu_start:
             include 'menu.asm'
 menu_end:
-            assert menu_end-menu_start<=MENU_N*512
             assert menu_end<=TAB_L*256
             save 'build/menu.bin',menu_start,menu_end-menu_start
 
@@ -5729,7 +5722,7 @@ menu_end:
 intro_start:
             include 'intro.asm'
 intro_stop:
-            assert intro_stop-intro_start<=INTRO_N*512
+            assert intro_stop<=#4000+15*1024      ; (il se decompresse sur place dans sa banque)
             assert intro_stop-intro_start+#A000<=#D400
             save 'build/intro.bin',#A000,intro_stop-intro_start
 
@@ -5740,7 +5733,7 @@ intro_stop:
 go_start:
             include 'gameover.asm'
 go_stop:
-            assert go_stop-go_start<=GO_N*512
+            assert go_stop<=#6000                 ; (CANVAS de hof.asm)
             save 'build/gover.bin',#D400,go_stop-go_start
 
 ;------------------------------------------------------------------------------
@@ -5750,8 +5743,7 @@ go_stop:
 hof_start:
             include 'hof.asm'
 hof_stop:
-            assert hof_stop-hof_start<=HOF_N*512
-            assert hof_stop<=CANVAS
+            assert hof_stop<=GO_LOAD
             save 'build/hof.bin',#E000,hof_stop-hof_start
 
 ;------------------------------------------------------------------------------
